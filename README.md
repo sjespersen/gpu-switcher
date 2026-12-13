@@ -195,6 +195,16 @@ would otherwise run the agent without that review (your own box, your own comman
   `POST /_ai/api/hold {"by": "<app>", "seconds": 90}`: what the page uses. The status has
   `gpus` (each card) and `gpu` (all cards as one: memory and power added up, the busiest load).
 - `GET /_ai/auth`: 204 with a valid login, for a reverse proxy's forward auth.
+- `GET /_ai/open/<name>`: a start page for a service that isn't running. `<name>` is a service
+  id, or a `site` or `group` several placements share (e.g. `swarm` for SwarmUI on either card).
+  It starts the placement that stops nothing (the fewest cards first), else offers each one with
+  what it would push aside, and goes on to it once it answers: to its panel (`/_ai/ui/<id>/`),
+  its site's link, or, shown in place of a proxy's error, the same address again. A stopped
+  panel (`/_ai/ui/<id>/`) sends you there. Behind the page: `GET /_ai/api/open?name=<name>`
+  (where it stands) and `POST /_ai/api/open {"name": "<name>"}` (start what stops nothing), or
+  with `"service": "<id>"` (start that one; JSON only). A reverse proxy can show it for an
+  app's 502, e.g. Caddy: `handle_errors 502 { method GET; rewrite * /_ai/open/swarm;
+  reverse_proxy <switcher> }`.
 
 ## Security
 

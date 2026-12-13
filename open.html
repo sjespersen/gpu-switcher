@@ -1,0 +1,82 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Starting · Local AI</title>{{favicon}}
+<style>
+{{style}}
+.opener { max-width: 460px; margin: 12vh auto 0; }
+.opener h1 { font-size: 18px; margin: 0; }
+.opener .msg { margin: 14px 0 4px; }
+.opener .opts { display: grid; gap: 8px; margin-top: 12px; }
+.opener .opts button { text-align: left; padding: 10px 12px; }
+.opener .opts button span { display: block; color: var(--muted); font-size: 12px; font-weight: 400; margin-top: 2px; }
+</style></head><body><main>
+<div class="card opener">
+<div class="brand">{{logo}}<div><h1 id="title">Starting…</h1><p class="sub"><a href="/">Local AI page</a></p></div></div>
+<p class="msg now-state busy" id="msg"><i class="dot pulse"></i><span>Checking…</span></p>
+<p class="err" id="err" hidden></p>
+<div class="opts" id="opts"></div>
+</div>
+<script>
+// Opened in place of a service that isn't running (Caddy's 502 for SwarmUI, a link, a stopped
+// panel): starts it where it stops nothing, else asks which placement may push what aside, then
+// goes on to it once it answers.
+const NAME = '{{name}}';
+const direct = location.pathname.startsWith('/_ai/open/');
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let asked = false, failed = false, timer;
+
+function say(text, cls = 'busy') {
+  $('msg').className = 'msg now-state ' + cls;
+  $('msg').innerHTML = (cls === 'busy' ? '<i class="dot pulse"></i>' : '<i class="dot"></i>') + '<span>' + esc(text) + '</span>';
+}
+function fail(text) { $('err').textContent = text; $('err').hidden = !text; }
+
+async function start(service) {
+  fail('');
+  $('opts').innerHTML = '';
+  asked = true;
+  const r = await fetch('/_ai/api/open', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                        body: JSON.stringify(service ? {name: NAME, service} : {name: NAME})});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { asked = false; failed = true; fail(d.error || 'Could not start it.'); }
+  poll();
+}
+
+function go(d) {
+  if (direct && d.ui) return location.replace(d.ui);
+  if (direct && d.site_url) return location.replace(d.site_url.replaceAll('{{.Host}}', location.hostname));
+  if (!direct) return location.reload();
+  say(d.title + ' is running.', 'on');
+}
+
+async function poll() {
+  clearTimeout(timer);
+  let d;
+  try {
+    const r = await fetch('/_ai/api/open?name=' + encodeURIComponent(NAME));
+    if (r.status === 401) return location.replace('/_ai/login?next=' + encodeURIComponent(location.pathname));
+    d = await r.json();
+    if (!r.ok) { say(d.error || 'Not found.', 'bad'); return; }
+  } catch (e) { say('The switcher does not answer.', 'bad'); timer = setTimeout(poll, 3000); return; }
+
+  if (d.state === 'ready') { $('title').textContent = d.title; say('Ready, opening…', 'on'); return go(d); }
+  if (d.state === 'starting') { $('title').textContent = 'Starting ' + d.title; say('Starting, it opens by itself once it answers…'); }
+  else if (d.state === 'switching') { say('Switching (' + d.to + ')…'); }
+  else {  // stopped
+    const opts = d.options || [];
+    const free = opts.find(o => !o.stops.length && !o.error);
+    $('title').textContent = (opts[0] && opts[0].title.split(' · ')[0]) + " isn't running";
+    if (asked && d.error) { asked = false; failed = true; fail(d.error); }
+    if (free && !asked && !failed) return start();  // after a failed start: only by a click
+    if (!asked) {
+      say(free ? 'Start it?' : 'Every card it can use is busy. Start it here anyway?', 'bad');
+      $('opts').innerHTML = opts.map(o => `<button ${o.error ? 'disabled' : ''} onclick="start('${esc(o.id)}')">${esc(o.title)}
+        <span>${o.error ? esc(o.error) : (o.stops.length ? 'stops ' + esc(o.stops.join(', ')) : 'stops nothing')}</span></button>`).join('');
+      timer = setTimeout(poll, 5000);
+      return;
+    }
+  }
+  timer = setTimeout(poll, 2000);
+}
+poll();
+</script></main></body></html>

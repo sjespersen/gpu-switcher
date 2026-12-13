@@ -702,6 +702,53 @@ def stop_one(sid):
         lock.release()
 
 
+OPEN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+
+
+def open_candidates(name, all_services):
+    """What /_ai/open/<name> can start: the services whose id, site or group is <name>, e.g. both
+    placements of SwarmUI (site swarm) or of Isaac Lab (group isaac). Not Ollama or a variant."""
+    return [s for s in all_services if not s["always_on"] and not s["variant_of"]
+            and name in (s["id"], s["site"], s["group"])]
+
+
+def open_options(found, all_services):
+    """Each candidate with what starting it would stop, best first: one that stops nothing, then
+    the fewest cards (a single-card placement leaves the other card to chat), then the page order."""
+    options = []
+    for i, s in enumerate(found):
+        stop, error = plan([s["id"]], all_services, False)
+        options.append({"id": s["id"], "title": s["title"], "about": s["about"],
+                        "stops": [x["title"] for x in stop], "error": error,
+                        "_rank": (bool(error), bool(stop), len(s["gpus"]) if s["gpus"] else 99, i)})
+    options.sort(key=lambda o: o.pop("_rank"))
+    return options
+
+
+def open_state(name):
+    """Where /_ai/open/<name> stands: ready (with where to go), starting, switching, or the choices."""
+    all_services = services()
+    found = open_candidates(name, all_services)
+    if not found:
+        return None, all_services
+    run = next((s for s in found if s["state"] in ("running", "restarting")), None)
+    if run:
+        ready = run["state"] == "running" and run["health"] in ("healthy", None)
+        site_url = None
+        if run["site"]:
+            try:
+                with open(LINKS_FILE) as f:
+                    site_url = next((l["url"] for l in json.load(f) if l.get("site") == run["site"]), None)
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
+        return {"state": "ready" if ready else "starting", "service": run["id"], "title": run["title"],
+                "ui": f"/_ai/ui/{run['id']}/" if run["ui"] else None, "site_url": site_url}, all_services
+    if switching["to"]:
+        return {"state": "switching", "to": switching["to"]}, all_services
+    return {"state": "stopped", "options": open_options(found, all_services),
+            "error": switching["error"]}, all_services
+
+
 def ollama_call(method, path, body=None, timeout=10):
     conn = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=timeout)
     try:
@@ -1437,6 +1484,8 @@ class Handler(BaseHTTPRequestHandler):
         if s is None:
             return self.send(404, "not found")
         if s["state"] != "running":
+            if self.command == "GET" and self.headers.get("Upgrade", "").lower() != "websocket":
+                return self.send(302, headers=[("Location", f"/_ai/open/{sid}")])
             return self.send(502, f"{s['title']} isn't running. Switch to it on the Local AI page.")
         path = "/" + rest + ("?" + url.query if url.query else "")
         try:
@@ -1519,9 +1568,25 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             if url.path.startswith("/_ai/api/"):
                 return self.json({"error": "login needed"}, 401)
-            return self.send(302, headers=[("Location", "/_ai/login?next=/")])
+            nxt = url.path if url.path.startswith("/_ai/open/") else "/"
+            return self.send(302, headers=[("Location", "/_ai/login?next=" + urllib.parse.quote(nxt))])
         if url.path == "/":
             return self.send(200, PAGE, "text/html; charset=utf-8")
+        if url.path.startswith("/_ai/open/"):
+            # A service's start page: Caddy shows it instead of SwarmUI's 502, links point at it.
+            name = url.path[len("/_ai/open/"):].strip("/")
+            if not OPEN_NAME.fullmatch(name):
+                return self.send(404, "not found")
+            return self.send(200, OPEN.replace("{{name}}", name), "text/html; charset=utf-8")
+        if url.path == "/_ai/api/open":
+            name = (urllib.parse.parse_qs(url.query).get("name") or [""])[0]
+            try:
+                st, _ = open_state(name) if OPEN_NAME.fullmatch(name) else (None, None)
+            except Exception as e:
+                return self.json({"error": str(e)}, 502)
+            if st is None:
+                return self.json({"error": f"nothing called {name}"}, 404)
+            return self.json(st)
         if url.path == "/_ai/api/links":
             try:
                 with open(LINKS_FILE) as f:
@@ -1676,6 +1741,41 @@ class Handler(BaseHTTPRequestHandler):
             if error:
                 return self.json({"error": error}, 400)
             return self.json({"scenarios": scenarios(services())})
+        if url.path == "/_ai/api/open":
+            # {"name": n}: start the candidate that stops nothing; {"name": n, "service": id}: that one,
+            # stopping what's in its way (the start page's buttons). JSON only, like the mode editor.
+            if "application/json" not in self.headers.get("Content-Type", ""):
+                return self.json({"error": "send JSON"}, 415)
+            try:
+                req = json.loads(raw or "{}")
+                name, sid = str(req.get("name", "")), str(req.get("service") or "")
+            except (ValueError, AttributeError):
+                return self.json({"error": "bad request"}, 400)
+            if not OPEN_NAME.fullmatch(name):
+                return self.json({"error": "bad name"}, 400)
+            st, _ = open_state(name)
+            if st is None:
+                return self.json({"error": f"nothing called {name}"}, 404)
+            if st["state"] != "stopped":
+                return self.json(st)
+            options = st["options"]
+            if sid:
+                pick = next((o for o in options if o["id"] == sid), None)
+                if pick is None:
+                    return self.json({"error": f"{sid} isn't one of {name}"}, 400)
+            elif not options[0]["stops"] and not options[0]["error"]:
+                pick = options[0]
+            else:
+                return self.json({"error": "every placement needs something stopped: pick one"}, 409)
+            if pick["error"]:
+                return self.json({"error": pick["error"]}, 409)
+            if pick["stops"] and hold["by"] and time.time() < hold["until"]:
+                return self.json({"error": f"{hold['by']} is using the GPU; stop it there first"}, 409)
+            if not lock.acquire(blocking=False):
+                return self.json({"error": f"already switching to {switching['to']}"}, 409)
+            switching["to"] = pick["id"]
+            threading.Thread(target=switch, args=(pick["id"],), daemon=True).start()
+            return self.json({"state": "switching", "to": pick["id"]}, 202)
         if url.path == "/_ai/api/switch":
             # {"service": id | "none"}, {"scenario": id} (a mode), or {"stop": id} (just that one).
             try:
@@ -1719,6 +1819,7 @@ with open(os.path.join(HERE, "style.css"), encoding="utf-8") as f:
     STYLE = f.read()
 LOGIN = template("login.html")
 PAGE = template("page.html")
+OPEN = template("open.html")
 
 if __name__ == "__main__":
     if SERVICES_FILE:
