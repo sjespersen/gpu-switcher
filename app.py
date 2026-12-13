@@ -63,7 +63,7 @@ POWER = os.environ.get("POWER") == "yes"
 POWER_FILE = os.path.join(os.path.dirname(STATE), "power")
 POWER_ACTIONS = ("suspend", "reboot", "poweroff")
 # The chat model last given the GPU, for API requests that name no model while none runs
-# (STATE says "none" after Stop or an idle stop).
+# (STATE says what runs: "none" once nothing does).
 LAST_CHAT_FILE = os.path.join(os.path.dirname(STATE), "last-chat")
 MODELS_DIR = os.environ.get("MODELS_DIR", "/models")   # AI_MODELS_DIR, read-only
 MEDIA_DIR = os.environ.get("MEDIA_DIR", "/media")      # AI_MEDIA_DIR, read-only
@@ -667,8 +667,7 @@ def switch(target):
         for s in all_services:
             if (s["id"] in wanted or s["always_on"]) and s["state"] != "running":
                 start_service(s)
-        with open(STATE, "w") as f:
-            f.write(target + "\n")
+        save_state(target)
         chat = next((s for s in all_services if s["id"] in wanted and s["models"]), None)
         if chat:
             activity["chat"] = chat["id"]
@@ -680,6 +679,24 @@ def switch(target):
     finally:
         switching["to"] = None
         lock.release()
+
+
+def save_state(target=None):
+    """Writes what has the cards now to STATE, which a redeploy starts again (homelab-agent's
+    before-up.sh): the mode <target> names if exactly its services run, else the running
+    services' ids, comma-separated, else "none". Not the last pick: a service that has stopped
+    since (Stop, an idle stop) must not come back with the next deploy."""
+    all_services = services()
+    running = [s["id"] for s in all_services if not s["always_on"] and s["state"] in ("running", "restarting")]
+    state = ",".join(running) or "none"
+    if target and target.startswith("scenario:"):
+        mode = next((m for m in scenarios(all_services) if m["id"] == target[9:]), None)
+        if mode and set(mode["services"]) == set(running):
+            state = target
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(state + "\n")
+    os.replace(tmp, STATE)
 
 
 def stop_one(sid):
@@ -694,6 +711,7 @@ def stop_one(sid):
         elif holds_gpu(s):
             stop_service(s)
             drop_unused([s], [x for x in all_services if x["id"] != sid and holds_gpu(x)])
+        save_state()
         switching["error"] = None
     except Exception as e:
         switching["error"] = str(e)

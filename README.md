@@ -151,7 +151,7 @@ Each entry has the label settings as keys (`title`, `about`, `kind`, `models` as
 | Setting | Default | What |
 |---|---|---|
 | `API_KEY` | (required) | Login for the page, Bearer token (or `x-api-key`) for the API |
-| `STATE_FILE` | `/state/active` | Which service was picked last; its folder also holds the other state files |
+| `STATE_FILE` | `/state/active` | What has the cards: the running services' ids (comma-separated), `scenario:<id>` while exactly a mode runs, or `none`; rewritten on every start and stop (idle stops too), so a redeploy brings back what ran. Its folder also holds the other state files |
 | `LISTEN`, `PORT` | `0.0.0.0`, `8079` | Where the page and the API listen. Use `127.0.0.1` outside a container |
 | `IDLE_MINUTES` | `0` (never) | Stop the chat model after this long without requests |
 | `SCENARIOS_FILE` | `scenarios.json` next to `STATE_FILE` | The modes, `{"scenarios": [{"id", "title", "about", "services": [ids]}]}`; the page's editor writes it. Without it, the `scenarios` in `SERVICES_FILE` |
